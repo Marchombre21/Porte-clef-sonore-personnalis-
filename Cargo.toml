@@ -9,7 +9,7 @@ name = "porte-clef"
 path = "./src/bin/main.rs"
 
 [dependencies]
-esp-hal = { version = "~1.2.2", features = ["esp32c3", "log-04", "unstable"] }
+esp-hal = { version = "~1.2.3", features = ["esp32c3", "log-04", "unstable"] }
 
 
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32c3", "log-04"] }

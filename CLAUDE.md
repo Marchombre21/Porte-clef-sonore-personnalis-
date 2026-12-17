@@ -33,6 +33,9 @@ L'ESP32-C3 n'a pas de DAC : toute la sortie audio passe par l'I2S vers le MAX983
 | Ampli SD (shutdown) | D2 | GPIO4 | LOW = ampli coupé (avant le sommeil) |
 | Ampli VIN | — | — | Sur BAT+ (2,5–5,5 V), pas sur 3V3 : les pics de courant de l'ampli ne doivent pas tirer sur le régulateur du MCU |
 | Ampli GND | GND | — | |
+| HP + / − | — | — | Sur les bornes de sortie du MAX98357A, aucun code |
+
+Les pastilles du XIAO sont marquées D0–D10, pas en numéros GPIO : DIN → D10, BCLK → D4, LRC → D5, SD → D2. Vérifier sur le brochage officiel Seeed avant de souder. Conseil : premier test sur plaque d'essai, alimenté en USB (VIN ampli provisoirement sur 5V).
 
 Pins à éviter :
 - GPIO2, GPIO8 et GPIO9 sont des broches de strapping. GPIO9 est en plus le bouton BOOT.
@@ -68,15 +71,23 @@ Broche SD du MAX98357A : sur le breakout, laissée flottante, elle sélectionne 
   - `highpass=f=250` : coupe les graves que le haut-parleur ne reproduit pas. Valeur provisoire, à caler sur le Fs du haut-parleur, encore inconnu.
   - `equalizer=f=3000:g=3` : accentue la zone d'intelligibilité.
   - `acompressor=ratio=4:attack=5:release=100:makeup=3` : réduit les pics et remonte le volume perçu.
-  - `alimiter=limit=0.89` : plafonne vers −1 dBFS. **À corriger** : ajouter `:level=0`, sinon `alimiter` renormalise à 0 dB. Mesuré : pics à −0,0 dB sur phrase1, 2 et 5.
+  - `alimiter=limit=0.89:level=0` : plafonne vers −1 dBFS. `level=0` empêche `alimiter` de renormaliser à 0 dB. Les `.raw` doivent être régénérés après cette correction (avant, pics mesurés à −0,0 dB sur phrase1, 2 et 5).
   - Format de sortie : PCM brut, mono, 16 kHz, signé 16 bits little-endian.
   - Vérifier les niveaux : `ffmpeg -f s16le -ar 16000 -ch_layout mono -i assets/phraseN.raw -af volumedetect -f null -`. Écouter : `ffplay -f s16le -ar 16000 -ch_layout mono assets/phraseN.raw`.
   - Les réglages fins se feront à l'oreille sur le vrai haut-parleur.
 - Inclusion : tableau écrit à la main `static PHRASES: [&[u8]; 5]` dans `src/bin/main.rs`, avec `include_bytes!("../../assets/phraseN.raw")`. Le chemin est relatif au fichier source. Pas de génération par `build.rs` : celui d'esp-generate est conservé tel quel. S'il faut un jour y ajouter du code, le placer après `linker_be_nice()`. Ajouter une phrase revient à mettre à jour le tableau et sa taille.
 - Actuellement 5 phrases, environ 2,3 à 3,3 s chacune, 468 Ko au total.
-- `include_bytes!` fournit des `u8` sans alignement garanti. Lire les échantillons avec `i16::from_le_bytes` et les copier dans un tampon DMA en RAM, en stéréo dupliquée. À vérifier : à ma connaissance, le GDMA de l'ESP32-C3 ne lit pas directement la flash.
+- Les `.raw` (s16le) sont poussés **tels quels** : `push(&[u8])` copie les octets de la flash vers le tampon DMA en RAM, l'ordre little-endian est celui attendu par l'I2S, et l'alignement n'importe pas. Pas de conversion `i16::from_le_bytes`. Le DMA ne lit que la RAM, jamais la flash.
 - Budget mémoire : 32 Ko/s, donc environ 1 Mo pour 10 phrases de 3 s. La flash fait 4 Mo, moins le binaire.
-- Sortie : I2S Philips standard, 16 bits, 16 kHz, en DMA. Données dupliquées en stéréo (cf. broche SD ci-dessus).
+- Sortie : I2S Philips standard (`TdmConfig::new_tdm_philips()`), `DataFormat::Data16Channel16`, 16 kHz, en DMA, avec `Channels::MONO`. D'après la doc d'esp-hal 1.2.3, MONO = deux canaux avec les mêmes données : le matériel duplique, pas de duplication manuelle. **À confirmer à l'oreille** : si le son est accéléré ×2 / une octave trop haut, repasser en `STEREO` et dupliquer chaque échantillon à la main (cf. broche SD ci-dessus).
+- Pas de MCLK (le MAX98357A n'en a pas) : ne pas appeler `with_mclk`.
+
+### Tampon DMA (`DmaTxStreamBuf`, esp-hal 1.2.3)
+
+- Créé par `dma_tx_stream_buffer!(4 * 4092, 1024)` : ~16 Ko en RAM, initialisé à zéro, en morceaux de 1024 octets. Le DMA le consomme à 32 Ko/s (mono 16 bits 16 kHz) ; la boucle `available_bytes()` / `push()` le réalimente au fil de l'eau.
+- Au `write`, sans pré-remplissage, **tout** le contenu du tampon est envoyé en premier : ~0,25 s de silence s'il contient des zéros. Accepté.
+- `write` consomme `I2sTx` et le tampon ; `wait()` les rend : les réassigner dans les variables `mut` déclarées avant la boucle.
+- Piège de réutilisation : le compteur interne `pre_filled` n'est jamais remis à zéro, et les octets de la lecture précédente restent dans le tampon (ils seraient rejoués). Solution retenue avant chaque lecture : `split()` → `fill(0)` sur les octets → `DmaTxStreamBuf::new(descr, buffer)`.
 - Choix de la phrase : aléatoire avec le RNG matériel d'esp-hal. Option : éviter de rejouer deux fois de suite la même phrase, en mémorisant la dernière en mémoire RTC, qui survit au deep sleep.
 
 ## Cycle de fonctionnement (version finale)
@@ -92,11 +103,22 @@ Objectif de consommation au repos : quelques dizaines de µA. Le XIAO n'a pas d'
 
 ## Développement
 
-**Avancement au 16/12/2026** : matériel pas encore reçu. Le template est généré (esp-hal 1.2.3 dans `Cargo.lock`). Les 5 phrases sont converties et embarquées, et `cargo build --release` passe, avec un avertissement normal : `PHRASES` n'est pas encore utilisé. Prochaine étape : écrire le code I2S + DMA du sinus (étape 2), compilable sans carte. Avant cela, corriger `level=0` dans `script.sh`.
+**Avancement au 17/12/2026** : matériel pas encore testé. esp-hal 1.2.3 (`~1.2.3` dans `Cargo.toml` ; ne pas passer en 1.3 : `esp-bootloader-esp-idf 0.6` exige `~1.2`). `level=0` corrigé dans `script.sh`.
+
+Code actuel de `main.rs` (compile) : I2S TX configuré (GPIO6/7/10, MONO, 16 kHz), broche SD (GPIO4) en `Output`, et dans `loop` : SD haut → reconstruction du tampon (`split`/`fill(0)`/`new`) → `write` → boucle `push` → `wait` → réassignation → SD bas → log du `result`. Les données sont encore un tableau de zéros (`samples`), et la lecture tourne en continu sans bouton. L'étape 2 (sinus) a été sautée : on passe directement à une phrase.
+
+`PHRASES` est commenté, et `assets/` / `sources/` ne sont pas sur ce poste (seulement sur le PC fixe).
+
+Prochaines étapes :
+1. Sur le PC avec les fichiers audio : régénérer les `.raw`, décommenter `PHRASES`, remplacer `samples` par `PHRASES[0]`, tester sur la carte (vérifier la vitesse du son pour MONO, et l'absence de restes de la phrase précédente).
+2. Étape 4 : décommenter l'`Input` du bouton (GPIO3, pull-up, `is_low()`), lire dans un `if`, anti-rebond, attente du relâchement, puis choix aléatoire avec `esp_hal::rng::Rng::new()` / `.random()` (lire la doc sur la qualité de l'aléa).
+3. `cargo fmt` (indentation mixte tabulations/espaces).
+
+Notions déjà expliquées à l'utilisateur (ne pas répéter) : I2C vs I2S, `Input` + pull-up vs `Output`, deep sleep = reboot au réveil, rôle du DMA et du tampon RAM, `I2s` vs `i2s_tx` (TX = l'ESP émet, RX inutile), `Result` / `unwrap`, ownership de `write`/`wait`.
 
 - **Étape 1** : template généré, logs visibles sur le moniteur série. Les logs restent à vérifier sur la carte.
-- **Étape 2** : lecture d'un son de test (sinus généré en code) en I2S.
-- **Étape 3** : lecture d'une phrase embarquée.
+- **Étape 2** : lecture d'un son de test (sinus généré en code) en I2S. Sautée.
+- **Étape 3** : lecture d'une phrase embarquée. Code écrit, à tester sur la carte.
 - **Étape 4** : bouton en polling dans une boucle, avec anti-rebond, et phrase aléatoire. **Sans deep sleep.**
 - **Étape 5** : ajout du deep sleep et du réveil GPIO, à la fin seulement.
 
