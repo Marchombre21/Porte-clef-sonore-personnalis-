@@ -75,7 +75,7 @@ Broche SD du MAX98357A : sur le breakout, laissée flottante, elle sélectionne 
   - Format de sortie : PCM brut, mono, 16 kHz, signé 16 bits little-endian.
   - Vérifier les niveaux : `ffmpeg -f s16le -ar 16000 -ch_layout mono -i assets/phraseN.raw -af volumedetect -f null -`. Écouter : `ffplay -f s16le -ar 16000 -ch_layout mono assets/phraseN.raw`.
   - Les réglages fins se feront à l'oreille sur le vrai haut-parleur.
-- Inclusion : tableau écrit à la main `static PHRASES: [&[u8]; 5]` dans `src/bin/main.rs`, avec `include_bytes!("../../assets/phraseN.raw")`. Le chemin est relatif au fichier source. Pas de génération par `build.rs` : celui d'esp-generate est conservé tel quel. S'il faut un jour y ajouter du code, le placer après `linker_be_nice()`. Ajouter une phrase revient à mettre à jour le tableau et sa taille.
+- Inclusion : tableau écrit à la main `static SOUNDS: [&[u8]; 5]` dans `src/bin/main.rs`, avec `include_bytes!("../../assets/phraseN.raw")`. Le chemin est relatif au fichier source. Pas de génération par `build.rs` : celui d'esp-generate est conservé tel quel. S'il faut un jour y ajouter du code, le placer après `linker_be_nice()`. Ajouter une phrase revient à mettre à jour le tableau et sa taille.
 - Actuellement 5 phrases, environ 2,3 à 3,3 s chacune, 468 Ko au total.
 - Les `.raw` (s16le) sont poussés **tels quels** : `push(&[u8])` copie les octets de la flash vers le tampon DMA en RAM, l'ordre little-endian est celui attendu par l'I2S, et l'alignement n'importe pas. Pas de conversion `i16::from_le_bytes`. Le DMA ne lit que la RAM, jamais la flash.
 - Budget mémoire : 32 Ko/s, donc environ 1 Mo pour 10 phrases de 3 s. La flash fait 4 Mo, moins le binaire.
@@ -84,11 +84,16 @@ Broche SD du MAX98357A : sur le breakout, laissée flottante, elle sélectionne 
 
 ### Tampon DMA (`DmaTxStreamBuf`, esp-hal 1.2.3)
 
-- Créé par `dma_tx_stream_buffer!(4 * 4092, 1024)` : ~16 Ko en RAM, initialisé à zéro, en morceaux de 1024 octets. Le DMA le consomme à 32 Ko/s (mono 16 bits 16 kHz) ; la boucle `available_bytes()` / `push()` le réalimente au fil de l'eau.
+- Créé par `dma_tx_stream_buffer!(4 * 4096, 1024)` : 16 Ko en RAM, initialisé à zéro, 16 descripteurs de 1024 octets. (Avec `4 * 4092`, copié de la doc, les morceaux faisaient 1023 octets : 4092 = `CHUNK_SIZE` par défaut, plus grand multiple de 4 ≤ 4095, limite du champ taille 12 bits d'un descripteur.) `DmaTxStreamBuf::new` exige au moins 4 descripteurs. Le DMA le consomme à 32 Ko/s (mono 16 bits 16 kHz).
+- `push` ne copie que ce qui tient dans la place libre et renvoie le nombre d'octets copiés : boucle `while written < sentence.len()` avec `push(&sentence[written..])`.
+- Un morceau n'est confié au DMA qu'une fois plein : le dernier morceau incomplet (≤ 1023 octets, ~32 ms) n'est probablement pas joué. À vérifier à l'oreille ; sinon compléter avec des zéros.
 - Au `write`, sans pré-remplissage, **tout** le contenu du tampon est envoyé en premier : ~0,25 s de silence s'il contient des zéros. Accepté.
-- `write` consomme `I2sTx` et le tampon ; `wait()` les rend : les réassigner dans les variables `mut` déclarées avant la boucle.
+- `write` consomme `I2sTx` et le tampon ; `wait()` les rend : ils sont réassignés dans les variables `mut` déclarées avant la boucle. Avec `DEEP_SLEEP = true`, la boucle ne fait qu'un tour (`sleep_deep` renvoie `!`), mais les réassignations restent nécessaires pour le mode sans sommeil.
 - Piège de réutilisation : le compteur interne `pre_filled` n'est jamais remis à zéro, et les octets de la lecture précédente restent dans le tampon (ils seraient rejoués). Solution retenue avant chaque lecture : `split()` → `fill(0)` sur les octets → `DmaTxStreamBuf::new(descr, buffer)`.
-- Choix de la phrase : aléatoire avec le RNG matériel d'esp-hal. Option : éviter de rejouer deux fois de suite la même phrase, en mémorisant la dernière en mémoire RTC, qui survit au deep sleep.
+- Choix de la phrase : **lecture dans l'ordre**, en boucle (décision de l'utilisateur : pas d'aléatoire ; le seul besoin est de ne pas rejouer deux fois de suite la même phrase). L'index est dans `static ACTUAL: portable_atomic::AtomicUsize` avec `#[ram(unstable(rtc_fast, persistent))]`, pour survivre au deep sleep.
+  - Les atomiques acceptés par `persistent` sont ceux de `portable_atomic`, pas de `core::sync::atomic` (dépendance `portable-atomic = "1.15"` ajoutée). Pas de `static mut` : `load`/`store` avec `Ordering::Relaxed`, sans `unsafe`.
+  - Le C3 n'a que de la RAM RTC fast (8 Ko), pas de `rtc_slow`.
+  - Une valeur persistante peut être corrompue après certains resets : l'index est vérifié (`>= SOUNDS.len()` → 0) avant tout accès au tableau.
 
 ## Cycle de fonctionnement (version finale)
 
@@ -103,24 +108,29 @@ Objectif de consommation au repos : quelques dizaines de µA. Le XIAO n'a pas d'
 
 ## Développement
 
-**Avancement au 17/12/2026** : matériel pas encore testé. esp-hal 1.2.3 (`~1.2.3` dans `Cargo.toml` ; ne pas passer en 1.3 : `esp-bootloader-esp-idf 0.6` exige `~1.2`). `level=0` corrigé dans `script.sh`.
+**Avancement au 18/12/2026** : matériel pas encore reçu, donc rien n'a été testé sur la carte. esp-hal 1.2.3 (`~1.2.3` dans `Cargo.toml` ; ne pas passer en 1.3 : `esp-bootloader-esp-idf 0.6` exige `~1.2`). `level=0` corrigé dans `script.sh`.
 
-Code actuel de `main.rs` (compile) : I2S TX configuré (GPIO6/7/10, MONO, 16 kHz), broche SD (GPIO4) en `Output`, et dans `loop` : SD haut → reconstruction du tampon (`split`/`fill(0)`/`new`) → `write` → boucle `push` → `wait` → réassignation → SD bas → log du `result`. Les données sont encore un tableau de zéros (`samples`), et la lecture tourne en continu sans bouton. L'étape 2 (sinus) a été sautée : on passe directement à une phrase.
+Code actuel de `main.rs` (compile sans warning), étapes 3 à 5 écrites d'un bloc :
+- Bouton GPIO3 en `Input` (pull-up interne), `listen(Event::LowLevel)` + `apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true))`, appelés une fois avant la boucle. Sans source de réveil, `sleep_deep` panique et la puce ne se réveille plus.
+- Condition de lecture : `button.is_low() || button.caused_wakeup()` (l'appui bref, déjà relâché au démarrage, joue quand même). Anti-rebond 50 ms, `continue` si bouton haut et pas de réveil par le bouton. `caused_wakeup()` est enregistré au démarrage par esp-hal (`record_wakeup`) et n'est pas effacé par `listen`/`apply_wakeup_config`.
+- SD haut → tampon reconstruit → lecture de `SOUNDS[ACTUAL]` → `ACTUAL` avancé → `wait` → SD bas → log → attente du relâchement (polling 100 ms) → 30 ms d'anti-rebond (un pad au niveau de réveil à l'entrée en sommeil réveille aussitôt) → `LowPower::new(peripherals.LPWR).sleep_deep(rtc_config)`.
+- Un réveil causé par un rebond joue aussi une phrase (compromis accepté pour gérer l'appui bref).
+- `rtc_config = RtcSleepConfig::default()` pour l'instant. `RtcSleepConfig::deep()` (réglages basse consommation) est à essayer sur la carte, mais il active `rtc_fastmem_pd_en` : vérifier qu'`ACTUAL` survit quand même (logger l'index au démarrage). Décision de l'utilisateur : attendre le matériel pour trancher.
 
-`PHRASES` est commenté, et `assets/` / `sources/` ne sont pas sur ce poste (seulement sur le PC fixe).
+Prochaines étapes (à la réception du matériel) :
+1. Premiers tests audio avec `DEEP_SLEEP = false` (en haut de `main.rs`) : en deep sleep, l'USB disparaît juste après chaque lecture. **Repasser à `true` pour la version finale.** Le `sleep_deep` est dans un `if DEEP_SLEEP`, et les réassignations après `wait()` sont remises en permanence, pour que la boucle puisse refaire un tour. Conseillé : `const` plutôt que `static` (actuellement `static`). Vérifier qu'aucun warning n'apparaît avec `true`.
+2. Son : vitesse/hauteur en `MONO`, pas de restes de la phrase précédente, fin de phrase non coupée, log `Ok(())`.
+3. Réveil : appui bref et long jouent une phrase, pas de réveil intempestif. Si réveils intempestifs : pull-up externe 10 kΩ entre D1 et 3V3 (la doc de `WakeupConfig` le recommande pour un réveil sur niveau bas).
+4. Persistance d'`ACTUAL` avec `default()` puis `deep()`. Vérifier aussi si un flash espflash remet `ACTUAL` à zéro (inconnu).
+5. Consommation au repos, et état de la broche SD de l'ampli pendant le sommeil : les pads peuvent être isolés, GPIO4 n'est alors plus tenu bas. Si le breakout a un pull-up sur SD, l'ampli resterait allumé.
 
-Prochaines étapes :
-1. Sur le PC avec les fichiers audio : régénérer les `.raw`, décommenter `PHRASES`, remplacer `samples` par `PHRASES[0]`, tester sur la carte (vérifier la vitesse du son pour MONO, et l'absence de restes de la phrase précédente).
-2. Étape 4 : décommenter l'`Input` du bouton (GPIO3, pull-up, `is_low()`), lire dans un `if`, anti-rebond, attente du relâchement, puis choix aléatoire avec `esp_hal::rng::Rng::new()` / `.random()` (lire la doc sur la qualité de l'aléa).
-3. `cargo fmt` (indentation mixte tabulations/espaces).
-
-Notions déjà expliquées à l'utilisateur (ne pas répéter) : I2C vs I2S, `Input` + pull-up vs `Output`, deep sleep = reboot au réveil, rôle du DMA et du tampon RAM, `I2s` vs `i2s_tx` (TX = l'ESP émet, RX inutile), `Result` / `unwrap`, ownership de `write`/`wait`.
+Notions déjà expliquées à l'utilisateur (ne pas répéter) : I2C vs I2S, `Input` + pull-up vs `Output`, deep sleep = reboot au réveil (`sleep_deep` renvoie `!`, `main` repart du début), rôle du DMA et du tampon RAM, descripteurs DMA (liste chaînée, champ `owner`, tampon circulaire), tampon = buffer, fonctionnement de `push`, `I2s` vs `i2s_tx` (TX = l'ESP émet, RX inutile), `Result` / `unwrap`, ownership de `write`/`wait`, `static mut` et `unsafe`, atomiques, RTC fast vs slow, anti-rebond à l'appui et au relâchement.
 
 - **Étape 1** : template généré, logs visibles sur le moniteur série. Les logs restent à vérifier sur la carte.
 - **Étape 2** : lecture d'un son de test (sinus généré en code) en I2S. Sautée.
 - **Étape 3** : lecture d'une phrase embarquée. Code écrit, à tester sur la carte.
-- **Étape 4** : bouton en polling dans une boucle, avec anti-rebond, et phrase aléatoire. **Sans deep sleep.**
-- **Étape 5** : ajout du deep sleep et du réveil GPIO, à la fin seulement.
+- **Étape 4** : bouton avec anti-rebond, phrases dans l'ordre. Code écrit, à tester sur la carte.
+- **Étape 5** : deep sleep et réveil GPIO. Code écrit avant les tests des étapes 3 et 4, à tester sur la carte.
 
 En deep sleep, le port USB disparaît et le flash échoue. Pour remettre la carte en mode téléchargement : maintenir **BOOT**, appuyer sur **RESET**, relâcher BOOT, puis `cargo run`.
 

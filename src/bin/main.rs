@@ -7,23 +7,31 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
-use core::ops::{Deref, DerefMut};
+use portable_atomic::AtomicUsize;
 
 use esp_hal::clock::CpuClock;
-use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
+use esp_hal::delay::Delay;
 use esp_hal::dma::DmaTxStreamBuf;
+use esp_hal::gpio::{Event, Input, InputConfig, Level, Output, OutputConfig, Pull, WakeupConfig};
 use esp_hal::i2s::master::{Channels, DataFormat, I2s, TdmConfig};
+use esp_hal::ram;
+use esp_hal::rtc_cntl::sleep::{LowPower, RtcSleepConfig};
 use esp_hal::time::Rate;
 use esp_hal::{dma_tx_stream_buffer, main};
 use log::{error, info};
 
-// static PHRASES: [&[u8]; 5] = [
-//     include_bytes!("../../assets/phrase1.raw"),
-//     include_bytes!("../../assets/phrase2.raw"),
-//     include_bytes!("../../assets/phrase3.raw"),
-//     include_bytes!("../../assets/phrase4.raw"),
-//     include_bytes!("../../assets/phrase5.raw"),
-//     ];
+#[ram(unstable(rtc_fast, persistent))]
+static ACTUAL: AtomicUsize = AtomicUsize::new(0);
+
+const DEEP_SLEEP: bool = true;
+
+static SOUNDS: [&[u8]; 5] = [
+    include_bytes!("../../assets/phrase1.raw"),
+    include_bytes!("../../assets/phrase2.raw"),
+    include_bytes!("../../assets/phrase3.raw"),
+    include_bytes!("../../assets/phrase4.raw"),
+    include_bytes!("../../assets/phrase5.raw"),
+];
 
 #[panic_handler]
 fn panic(panic_info: &core::panic::PanicInfo) -> ! {
@@ -49,58 +57,87 @@ fn main() -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
-    // let button = Input::new(
-    //     peripherals.GPIO3,
-    //     InputConfig::default().with_pull(Pull::Up),
-    // );
+    let mut button = Input::new(
+        peripherals.GPIO3,
+        InputConfig::default().with_pull(Pull::Up),
+    );
 
-    let mut tx_buffer = dma_tx_stream_buffer!(4 * 4092, 1024);
-    let samples: &[u8] = &[0; 32000]; // Make sure you're handling a slice with actual data
-	
-	let mut sd_pin = Output::new(peripherals.GPIO4, Level::Low, OutputConfig::default());
-	
+    let wakeup_config = WakeupConfig::default().with_low_power_path(true);
+    button.listen(Event::LowLevel);
+    button.apply_wakeup_config(&wakeup_config).unwrap();
+
+    let mut tx_buffer = dma_tx_stream_buffer!(4 * 4096, 1024);
+
+    let mut sd_pin = Output::new(peripherals.GPIO4, Level::Low, OutputConfig::default());
+
     let i2s = I2s::new(
-		peripherals.I2S0,
+        peripherals.I2S0,
         peripherals.DMA_CH0,
         TdmConfig::new_tdm_philips()
-		.with_sample_rate(Rate::from_hz(16000))
-		.with_data_format(DataFormat::Data16Channel16)
-		.with_channels(Channels::MONO),
-    ).unwrap();
-	
+            .with_sample_rate(Rate::from_hz(16000))
+            .with_data_format(DataFormat::Data16Channel16)
+            .with_channels(Channels::MONO),
+    )
+    .unwrap();
+
     let mut i2s_tx = i2s
-	.i2s_tx
-	.with_bclk(peripherals.GPIO6)
-	.with_ws(peripherals.GPIO7)
-	.with_dout(peripherals.GPIO10)
-	.build();
+        .i2s_tx
+        .with_bclk(peripherals.GPIO6)
+        .with_ws(peripherals.GPIO7)
+        .with_dout(peripherals.GPIO10)
+        .build();
 
+    let delay = Delay::new();
+    let mut low_power_handler = LowPower::new(peripherals.LPWR);
+    let rtc_config = RtcSleepConfig::default();
+    let order = core::sync::atomic::Ordering::Relaxed;
 
-	loop {
-		sd_pin.set_high();
-	
-		let (descr, mut buffer) = tx_buffer.split();
-		buffer.fill(0);
-		let real_buffer = DmaTxStreamBuf::new(descr, buffer).unwrap();
-		let mut transfer = i2s_tx.write(real_buffer).unwrap();
-		let mut written = 0;
-		let samples_len = samples.len();
-		while written < samples_len {
-			if transfer.available_bytes() > 0 {
-				let out_written = transfer.push(&samples[written..]);
-				written += out_written;
-			}
+    loop {
+        if button.is_low() || button.caused_wakeup() {
+            delay.delay_millis(50);
+            if button.is_high() && !button.caused_wakeup() {
+                continue;
+            }
+            sd_pin.set_high();
+
+            let (descr, mut buffer) = tx_buffer.split();
+            buffer.fill(0);
+            let mut written = 0;
+            let mut index = ACTUAL.load(order);
+            if index >= SOUNDS.len() {
+                ACTUAL.store(0, order);
+                index = 0;
+            }
+            let sentence = SOUNDS[index];
+            let real_buffer = DmaTxStreamBuf::new(descr, buffer).unwrap();
+            let mut transfer = i2s_tx.write(real_buffer).unwrap();
+            while written < sentence.len() {
+                if transfer.available_bytes() > 0 {
+                    let out_written = transfer.push(&sentence[written..]);
+                    written += out_written;
+                }
+            }
+            if index >= SOUNDS.len() - 1 {
+                ACTUAL.store(0, order);
+            } else {
+                ACTUAL.store(index + 1, order);
+            }
+
+            // Wait for DMA to completely transfer the bytes written above
+            let (result, new_i2s_tx, new_tx_buffer) = transfer.wait();
+			i2s_tx = new_i2s_tx;
+			tx_buffer = new_tx_buffer;
+
+            sd_pin.set_low();
+
+            info!("{:?}", result);
+            while button.is_low() {
+                delay.delay_millis(100);
+            }
+            delay.delay_millis(100);
+        }
+		if DEEP_SLEEP {
+			low_power_handler.sleep_deep(rtc_config);
 		}
-	
-		// Wait for DMA to completely transfer the bytes written above
-		let (result, i2s_tx_new, tx_buffer_new) = transfer.wait();
-		i2s_tx = i2s_tx_new;
-		tx_buffer = tx_buffer_new;
-		sd_pin.set_low();
-	
-		info!("{:?}", result);
-		
     }
-
-    // for inspiration have a look at the examples at https://github.com/esp-rs/esp-hal/tree/esp-hal-v1.2.2/examples
 }

@@ -935,6 +935,7 @@ dependencies = [
  "esp-hal",
  "esp-println",
  "log",
+ "portable-atomic",
 ]
 
 [[package]]
