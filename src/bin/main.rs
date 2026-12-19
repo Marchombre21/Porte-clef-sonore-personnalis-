@@ -23,14 +23,14 @@ use log::{error, info};
 #[ram(unstable(rtc_fast, persistent))]
 static ACTUAL: AtomicUsize = AtomicUsize::new(0);
 
-const DEEP_SLEEP: bool = true;
+const DEEP_SLEEP: bool = false;
 
-static SOUNDS: [&[u8]; 5] = [
+static SOUNDS: [&[u8]; 4] = [
     include_bytes!("../../assets/phrase1.raw"),
     include_bytes!("../../assets/phrase2.raw"),
     include_bytes!("../../assets/phrase3.raw"),
     include_bytes!("../../assets/phrase4.raw"),
-    include_bytes!("../../assets/phrase5.raw"),
+    // include_bytes!("../../assets/phrase5.raw"),
 ];
 
 #[panic_handler]
@@ -131,6 +131,7 @@ fn main() -> ! {
             sd_pin.set_low();
 
             info!("{:?}", result);
+            info!("{:?}", ACTUAL.load(order));
             while button.is_low() {
                 delay.delay_millis(100);
             }

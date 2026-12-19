@@ -15,8 +15,8 @@ Cadeau de Noël pour Marie-line, fan de Motörhead. C'est un porte-clef avec un 
 | Composant | Référence |
 |---|---|
 | MCU | Seeed Studio XIAO ESP32C3 (RISC-V, 400 Ko SRAM, 4 Mo flash, chargeur LiPo intégré, USB-Serial-JTAG natif) |
-| Batterie | EEMB LiPo 3,7 V 300 mAh 602030, connecteur JST 2.0 (à souder sur les pastilles BAT+/BAT- au dos du XIAO, vérifier la polarité) |
-| Ampli | MAX98357A, I2S, classe D, mono 3 W |
+| Batterie | EEMB LiPo 3,7 V 300 mAh 602030 (LP602030), fils rouge (+) / noir (−) avec connecteur JST 2.0 |
+| Ampli | MAX98357A, I2S, classe D, mono 3 W, breakout HW-792 (reçu en 2 exemplaires) |
 | Haut-parleur | 2 W, 8 Ω |
 | Bouton | bouton-poussoir, actif à l'état bas |
 
@@ -40,6 +40,30 @@ Les pastilles du XIAO sont marquées D0–D10, pas en numéros GPIO : DIN → D1
 Pins à éviter :
 - GPIO2, GPIO8 et GPIO9 sont des broches de strapping. GPIO9 est en plus le bouton BOOT.
 - GPIO20/21 correspondent à UART0. La ROM y émet au boot.
+
+### Constats à la réception du matériel (18/12/2026)
+
+- **Batterie** : pas de broches BAT sur le XIAO. Ce sont deux pastilles CMS au dos, marquées « BAT », entre D2 et D3 (− en haut, + en bas sur la sérigraphie). Décision de l'utilisateur : couper le connecteur JST et souder les fils directement sur les pastilles (appareil non destiné à être modifié). Vérifier rouge = + au multimètre, couper et souder un fil à la fois. Prévoir aussi un fil de BAT+ vers VIN de l'ampli pour la version finale.
+- Le câble fourni avec le XIAO est l'**antenne Wi-Fi/BLE** (connecteur U.FL entre BOOT et RESET), inutile pour ce projet.
+- **Bouton** à 4 pattes : une patte sur D1, la patte **en diagonale** sur **GND** (pas 3V3 : pull-up interne, actif à l'état bas).
+- **Sortie haut-parleur** de l'ampli : les deux petits trous marqués − / + (côté composants), où se soude le bornier vert fourni. « 3W » et « 4-8Ω » ne sont que de la sérigraphie. Aucune des deux sorties ne doit être reliée à GND (sortie en pont).
+- **Barrettes de broches** : à souder sur l'ampli et le XIAO pour la breadboard (un simple emboîtement donne des contacts intermittents). Sur le XIAO : support plastique et longues broches **côté inscriptions**, soudure côté composants, pour garder USB et BOOT accessibles. Ampli : puce vers le haut. Pour la version finale, couper les broches à ras et souder les fils dessus.
+- L'utilisateur n'avait jamais soudé : commencer par l'ampli (un exemplaire de rechange), puis le XIAO (un seul exemplaire).
+
+### Câblage sur breadboard (tests, alimentation USB)
+
+| XIAO | Vers | État |
+|---|---|---|
+| D1 | bouton | fait |
+| GND | bouton (patte opposée en diagonale) | fait |
+| D2 | SD ampli | fait |
+| D4 | BCLK ampli | fait |
+| D5 | LRC ampli | fait |
+| D10 | DIN ampli | fait |
+| VUSB | Vin ampli | fait (provisoire, BAT+ en version finale) |
+| GND | GND ampli | fait (via le rail −) |
+
+GAIN non connecté. Haut-parleur sur le bornier de sortie.
 
 Broche SD du MAX98357A : sur le breakout, laissée flottante, elle sélectionne le mix (L+R)/2. Pilotée à 3,3 V par un GPIO, elle peut ne sélectionner que le canal gauche. Envoyer donc le même échantillon sur les deux canaux. GAIN non connecté = 9 dB.
 
@@ -75,11 +99,11 @@ Broche SD du MAX98357A : sur le breakout, laissée flottante, elle sélectionne 
   - Format de sortie : PCM brut, mono, 16 kHz, signé 16 bits little-endian.
   - Vérifier les niveaux : `ffmpeg -f s16le -ar 16000 -ch_layout mono -i assets/phraseN.raw -af volumedetect -f null -`. Écouter : `ffplay -f s16le -ar 16000 -ch_layout mono assets/phraseN.raw`.
   - Les réglages fins se feront à l'oreille sur le vrai haut-parleur.
-- Inclusion : tableau écrit à la main `static SOUNDS: [&[u8]; 5]` dans `src/bin/main.rs`, avec `include_bytes!("../../assets/phraseN.raw")`. Le chemin est relatif au fichier source. Pas de génération par `build.rs` : celui d'esp-generate est conservé tel quel. S'il faut un jour y ajouter du code, le placer après `linker_be_nice()`. Ajouter une phrase revient à mettre à jour le tableau et sa taille.
-- Actuellement 5 phrases, environ 2,3 à 3,3 s chacune, 468 Ko au total.
+- Inclusion : tableau écrit à la main `static SOUNDS: [&[u8]; N]` dans `src/bin/main.rs`, avec `include_bytes!("../../assets/phraseN.raw")`. Le chemin est relatif au fichier source. Pas de génération par `build.rs` : celui d'esp-generate est conservé tel quel. S'il faut un jour y ajouter du code, le placer après `linker_be_nice()`. Ajouter une phrase revient à mettre à jour le tableau et sa taille.
+- Actuellement 4 phrases (19/12 : un doublon supprimé de `sources/`, `assets/` et du tableau). Objectif : en ajouter 2 ou 3.
 - Les `.raw` (s16le) sont poussés **tels quels** : `push(&[u8])` copie les octets de la flash vers le tampon DMA en RAM, l'ordre little-endian est celui attendu par l'I2S, et l'alignement n'importe pas. Pas de conversion `i16::from_le_bytes`. Le DMA ne lit que la RAM, jamais la flash.
 - Budget mémoire : 32 Ko/s, donc environ 1 Mo pour 10 phrases de 3 s. La flash fait 4 Mo, moins le binaire.
-- Sortie : I2S Philips standard (`TdmConfig::new_tdm_philips()`), `DataFormat::Data16Channel16`, 16 kHz, en DMA, avec `Channels::MONO`. D'après la doc d'esp-hal 1.2.3, MONO = deux canaux avec les mêmes données : le matériel duplique, pas de duplication manuelle. **À confirmer à l'oreille** : si le son est accéléré ×2 / une octave trop haut, repasser en `STEREO` et dupliquer chaque échantillon à la main (cf. broche SD ci-dessus).
+- Sortie : I2S Philips standard (`TdmConfig::new_tdm_philips()`), `DataFormat::Data16Channel16`, 16 kHz, en DMA, avec `Channels::MONO`. D'après la doc d'esp-hal 1.2.3, MONO = deux canaux avec les mêmes données : le matériel duplique, pas de duplication manuelle. **Confirmé à l'oreille le 19/12** : bonne hauteur, pas besoin de `STEREO`.
 - Pas de MCLK (le MAX98357A n'en a pas) : ne pas appeler `with_mclk`.
 
 ### Tampon DMA (`DmaTxStreamBuf`, esp-hal 1.2.3)
@@ -108,7 +132,7 @@ Objectif de consommation au repos : quelques dizaines de µA. Le XIAO n'a pas d'
 
 ## Développement
 
-**Avancement au 18/12/2026** : matériel pas encore reçu, donc rien n'a été testé sur la carte. esp-hal 1.2.3 (`~1.2.3` dans `Cargo.toml` ; ne pas passer en 1.3 : `esp-bootloader-esp-idf 0.6` exige `~1.2`). `level=0` corrigé dans `script.sh`.
+**Avancement au 19/12/2026** : matériel reçu, câblage sur breadboard terminé. Barrettes de l'ampli soudées et vérifiées au multimètre le 19/12 (DT830B, sans buzzer : Ω 200 / ▶| / V⎓ 20) : aucun pont entre broches voisines ni Vin–GND (« 1 »), test diode rouge sur GND → ~600 sur toutes les broches de signal. XIAO soudé et vérifié (5V = 4,9 V, 3V3 = 3,3 V sous USB). GND ampli ajoutée, haut-parleur branché. Flash depuis WSL2 via usbipd-win (`usbipd attach --wsl --auto-attach --busid <BUSID>`, XIAO = `303a:1001`). **19/12 : premier test réussi avec `DEEP_SLEEP = false`** (après réajustement du bouton sur la breadboard) : un appui joue une phrase. `Channels::MONO` confirmé à l'oreille (bonne hauteur), phrases dans l'ordre. Restent à vérifier : fin de phrase non coupée, pas de restes. **Prochaine séance (20/12)** : trouver 2-3 phrases supplémentaires, puis commencer l'assemblage final. esp-hal 1.2.3 (`~1.2.3` dans `Cargo.toml` ; ne pas passer en 1.3 : `esp-bootloader-esp-idf 0.6` exige `~1.2`). `level=0` corrigé dans `script.sh`.
 
 Code actuel de `main.rs` (compile sans warning), étapes 3 à 5 écrites d'un bloc :
 - Bouton GPIO3 en `Input` (pull-up interne), `listen(Event::LowLevel)` + `apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true))`, appelés une fois avant la boucle. Sans source de réveil, `sleep_deep` panique et la puce ne se réveille plus.
@@ -117,14 +141,14 @@ Code actuel de `main.rs` (compile sans warning), étapes 3 à 5 écrites d'un bl
 - Un réveil causé par un rebond joue aussi une phrase (compromis accepté pour gérer l'appui bref).
 - `rtc_config = RtcSleepConfig::default()` pour l'instant. `RtcSleepConfig::deep()` (réglages basse consommation) est à essayer sur la carte, mais il active `rtc_fastmem_pd_en` : vérifier qu'`ACTUAL` survit quand même (logger l'index au démarrage). Décision de l'utilisateur : attendre le matériel pour trancher.
 
-Prochaines étapes (à la réception du matériel) :
+Prochaines étapes (une fois les soudures et le câblage terminés) :
 1. Premiers tests audio avec `DEEP_SLEEP = false` (en haut de `main.rs`) : en deep sleep, l'USB disparaît juste après chaque lecture. **Repasser à `true` pour la version finale.** Le `sleep_deep` est dans un `if DEEP_SLEEP`, et les réassignations après `wait()` sont remises en permanence, pour que la boucle puisse refaire un tour. Conseillé : `const` plutôt que `static` (actuellement `static`). Vérifier qu'aucun warning n'apparaît avec `true`.
 2. Son : vitesse/hauteur en `MONO`, pas de restes de la phrase précédente, fin de phrase non coupée, log `Ok(())`.
 3. Réveil : appui bref et long jouent une phrase, pas de réveil intempestif. Si réveils intempestifs : pull-up externe 10 kΩ entre D1 et 3V3 (la doc de `WakeupConfig` le recommande pour un réveil sur niveau bas).
 4. Persistance d'`ACTUAL` avec `default()` puis `deep()`. Vérifier aussi si un flash espflash remet `ACTUAL` à zéro (inconnu).
 5. Consommation au repos, et état de la broche SD de l'ampli pendant le sommeil : les pads peuvent être isolés, GPIO4 n'est alors plus tenu bas. Si le breakout a un pull-up sur SD, l'ampli resterait allumé.
 
-Notions déjà expliquées à l'utilisateur (ne pas répéter) : I2C vs I2S, `Input` + pull-up vs `Output`, deep sleep = reboot au réveil (`sleep_deep` renvoie `!`, `main` repart du début), rôle du DMA et du tampon RAM, descripteurs DMA (liste chaînée, champ `owner`, tampon circulaire), tampon = buffer, fonctionnement de `push`, `I2s` vs `i2s_tx` (TX = l'ESP émet, RX inutile), `Result` / `unwrap`, ownership de `write`/`wait`, `static mut` et `unsafe`, atomiques, RTC fast vs slow, anti-rebond à l'appui et au relâchement.
+Notions déjà expliquées à l'utilisateur (ne pas répéter) : I2C vs I2S, `Input` + pull-up vs `Output`, deep sleep = reboot au réveil (`sleep_deep` renvoie `!`, `main` repart du début), rôle du DMA et du tampon RAM, bouton actif bas câblé vers GND, technique de soudure des barrettes (chauffer pastille + broche, étain sur la jonction, cône brillant, ponts), descripteurs DMA (liste chaînée, champ `owner`, tampon circulaire), tampon = buffer, fonctionnement de `push`, `I2s` vs `i2s_tx` (TX = l'ESP émet, RX inutile), `Result` / `unwrap`, ownership de `write`/`wait`, `static mut` et `unsafe`, atomiques, RTC fast vs slow, anti-rebond à l'appui et au relâchement.
 
 - **Étape 1** : template généré, logs visibles sur le moniteur série. Les logs restent à vérifier sur la carte.
 - **Étape 2** : lecture d'un son de test (sinus généré en code) en I2S. Sautée.
